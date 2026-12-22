@@ -20,6 +20,8 @@ COPY app/requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app/energyoptimizer ./energyoptimizer
+# Compiled at build time: PYTHONDONTWRITEBYTECODE would otherwise repeat it at every start.
+RUN python -m compileall -q energyoptimizer
 
 VOLUME /data
 EXPOSE 80

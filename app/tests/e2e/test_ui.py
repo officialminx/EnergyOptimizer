@@ -84,3 +84,16 @@ def test_every_button_has_an_accessible_name(app):
         return !name;
     }).map(b => b.outerHTML.slice(0, 80))""")
     assert missing == []
+
+
+def test_recovers_when_requests_are_never_answered(app, server):
+    """Phone wakes up or changes the network: requests on the old connection stay open for ever."""
+    app.goto(server + "/")
+    app.wait_for_function("lastSt!==null&&typeof lastSt==='object'")
+    held = []
+    app.route("**/api/**", lambda route: held.append(route))
+    app.wait_for_selector("#conn-lost-ov", state="visible", timeout=20000)
+    # Requests must not pile up: the browser only has a handful of connections per host.
+    assert sum("/api/status" in r.request.url for r in held) <= 3
+    app.unroute("**/api/**")
+    app.wait_for_selector("#conn-lost-ov", state="hidden", timeout=20000)

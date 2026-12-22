@@ -4,6 +4,14 @@
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
 <title>EnergyOptimizer</title>
 <script src="/i18n.js"></script>
+<script>
+// Ask for the live values right away instead of after all scripts; api() picks the answer up.
+if(!/[?&]demo=1\b/.test(location.search))(function(){
+  var ac=new AbortController();
+  window.earlyStatus={ac:ac,p:fetch('/api/status',{signal:ac.signal})};
+  window.earlyStatus.p.catch(function(){});
+})();
+</script>
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <link rel="icon" type="image/png" href="/apple-touch-icon.png">
 <meta name="apple-mobile-web-app-title" content="EnergyOptimizer">

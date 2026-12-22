@@ -231,6 +231,46 @@ async def test_static_assets_are_versioned(client):
     assert (await client.get("/static/../web.py")).status == 404
 
 
+async def test_first_load_is_small_and_cacheable(client):
+    import re
+    await client.post("/api/wizard", json={"done": True})
+    r = await client.get("/")
+    html = await r.text()
+    assert r.headers["Content-Encoding"] == "gzip" and int(r.headers["Content-Length"]) < 40_000
+    # One script file, and the dictionary only where it is needed.
+    urls = [u.replace("&amp;", "&") for u in re.findall(r'<script src="([^"]+)"', html)]
+    assert len(urls) == 2 and urls[0].startswith("/i18n.js?l=de&v=") and urls[1].startswith("/static/app.js?v=")
+    total = 0
+    for u in urls:
+        a = await client.get(u)
+        assert a.status == 200 and "immutable" in a.headers["Cache-Control"]
+        assert a.headers["Content-Encoding"] == "gzip"
+        total += int(a.headers["Content-Length"])
+    assert total < 80_000
+    again = await client.get("/", headers={"If-None-Match": r.headers["ETag"]})
+    assert again.status == 304
+
+
+async def test_bundle_holds_every_script_in_order(client):
+    import os
+
+    from energyoptimizer.web import STATIC
+    js = await (await client.get("/static/app.js")).text()
+    marks = [js.index(open(os.path.join(STATIC, "js", n), encoding="utf-8").read())
+             for n in ("core.js", "nav.js", "demo.js", "main.js")]
+    assert marks == sorted(marks)
+    assert all(open(os.path.join(STATIC, "js", n), encoding="utf-8").read() in js
+               for n in os.listdir(os.path.join(STATIC, "js")))
+
+
+async def test_plain_answers_for_clients_without_gzip(client):
+    for path in ("/", "/i18n.js", "/api/status"):
+        r = await client.get(path, headers={"Accept-Encoding": "identity"})
+        assert r.status == 200 and "Content-Encoding" not in r.headers
+    r = await client.get("/api/status")
+    assert r.headers["Content-Encoding"] == "gzip" and "cfg" in await r.json()
+
+
 async def test_invalid_day_is_ignored_not_an_error(client):
     r = await client.get("/api/history?d=20250231")
     assert r.status == 200 and "day" not in await r.json()

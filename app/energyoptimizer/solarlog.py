@@ -229,6 +229,8 @@ class SolarLogClient:
 
     async def _retry_login_hashed(self, username: str) -> tuple[str, dict[str, str]]:
         """Second login attempt with the bcrypt-hashed password."""
+        import asyncio
+
         import bcrypt
 
         salt = (await self.request(REQ_SALT, allow_relogin=False)).get("550", {})
@@ -241,7 +243,8 @@ class SolarLogClient:
             raise SolarLogAuthError("Solar-Log rejected the password")
 
         try:
-            hashed = bcrypt.hashpw(self.password.encode(), salt.encode()).decode()
+            # Deliberately slow, on a Raspberry Pi for a good part of a second: not in the event loop.
+            hashed = (await asyncio.to_thread(bcrypt.hashpw, self.password.encode(), salt.encode())).decode()
         except (TypeError, ValueError) as err:
             raise SolarLogAuthError("Solar-Log returned a salt that bcrypt does not accept") from err
 
