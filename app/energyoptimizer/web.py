@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import gzip
 import hashlib
 import hmac
 import json
 import logging
 import os
+import re
 import secrets
 from calendar import monthrange
 from datetime import datetime
@@ -66,6 +68,17 @@ def _read_bytes(name: str) -> bytes:
         return f.read()
 
 
+GZIP_MIN = 1024             # smaller answers fit into one packet anyway
+GZIP_TYPES = ("application/json", "application/javascript", "text/html", "text/css", "text/csv")
+JS_TAGS = re.compile(r'(?:<script src="/static/js/[\w.-]+\.js\?v=\{\{V\}\}"></script>\s*)+')
+JS_TAG = re.compile(r'/static/(js/[\w.-]+\.js)\?')
+BUNDLE = "app.js"
+
+
+def _accepts_gzip(req: web.Request) -> bool:
+    return "gzip" in req.headers.get("Accept-Encoding", "").lower()
+
+
 ASSET_TYPES = {".css": "text/css", ".js": "application/javascript"}
 
 
@@ -87,11 +100,6 @@ def _load_assets() -> dict[str, tuple[bytes, str]]:
 class WebApi:
     def __init__(self, eo) -> None:
         self.eo = eo
-        self.index_html = _read("index.html")
-        self.login_html = _read("login.html")
-        self.setup_html = _read("setup.html")
-        self.wizard_html = _read("wizard.html")
-        self.i18n_js = _read("i18n.js").replace("/*EN*/{}", _read("i18n-en.json").strip(), 1)
         self.icon = _read_bytes("icon.png")
         self.dev = os.environ.get("EO_DEV") == "1"
         self._load_pages()
@@ -104,9 +112,16 @@ class WebApi:
 
     def _load_pages(self) -> None:
         self.index_html = _read("index.html")
+        self.login_html = _read("login.html")
+        self.setup_html = _read("setup.html")
         self.wizard_html = _read("wizard.html")
-        self.i18n_js = _read("i18n.js").replace("/*EN*/{}", _read("i18n-en.json").strip(), 1)
+        # The German pages only need the small runtime, not the 100 KB dictionary.
+        self.i18n_base = _read("i18n.js")
+        self.i18n_js = self.i18n_base.replace("/*EN*/{}", _read("i18n-en.json").strip(), 1)
         self.assets = _load_assets()
+        self._gz: dict[bytes, bytes] = {}
+        if not self.dev:
+            self._bundle_scripts()
         h = hashlib.sha256((self.index_html + self.i18n_js).encode())
         for name in sorted(self.assets):
             h.update(self.assets[name][0])
@@ -114,6 +129,30 @@ class WebApi:
         # Stylesheet and scripts are referenced with ?v=<etag>, so a new version is
         # always fetched while unchanged files come from the browser cache.
         self.index_html = self.index_html.replace("{{V}}", self.etag)
+
+    def _bundle_scripts(self) -> None:
+        """Serves the scripts of the main page as one file: over a mobile connection
+        every extra request costs a round trip. With EO_DEV=1 they stay separate."""
+        m = JS_TAGS.search(self.index_html)
+        if m is None:
+            return
+        names = JS_TAG.findall(m.group(0))
+        body = b"\n;\n".join(self.assets[n][0] for n in names)
+        self.assets[BUNDLE] = (body, ASSET_TYPES[".js"])
+        self.index_html = (self.index_html[:m.start()]
+                           + f'<script src="/static/{BUNDLE}?v={{{{V}}}}"></script>\n'
+                           + self.index_html[m.end():])
+
+    def _static(self, req: web.Request, body: bytes, ctype: str, headers: dict) -> web.Response:
+        """Answer with a body that never changes while the app runs: compressed once, then reused."""
+        headers = {**headers, "Vary": "Accept-Encoding"}
+        if len(body) >= GZIP_MIN and _accepts_gzip(req):
+            packed = self._gz.get(body)
+            if packed is None:
+                packed = self._gz[body] = gzip.compress(body, 9, mtime=0)
+            body = packed
+            headers["Content-Encoding"] = "gzip"
+        return web.Response(body=body, content_type=ctype, charset="utf-8", headers=headers)
 
     def _dev_reload(self) -> None:
         """EO_DEV=1: read the web pages again on every request (development only)."""
@@ -257,7 +296,17 @@ class WebApi:
             raise
         if req.get(UPGRADE_KEY) and "Set-Cookie" not in resp.headers:
             self._with_auth_cookie(resp, req)
+        self._compress(req, resp)
         return self._headers(resp)
+
+    @staticmethod
+    def _compress(req: web.Request, resp) -> None:
+        """Compress API answers; files and pages that are already compressed stay as they are."""
+        if (type(resp) is web.Response and isinstance(resp.body, bytes) and len(resp.body) >= GZIP_MIN
+                and "Content-Encoding" not in resp.headers
+                and resp.content_type in GZIP_TYPES and _accepts_gzip(req)):
+            resp.headers["Vary"] = "Accept-Encoding"
+            resp.enable_compression(web.ContentCoding.gzip)
 
     @staticmethod
     def _headers(resp):
@@ -327,50 +376,54 @@ class WebApi:
     def lang(self) -> str:
         return self.eo.settings.cfg["lang"]
 
-    def _page(self, html: str, lang: str = "", **headers) -> web.Response:
+    def _page(self, req: web.Request, html: str, lang: str = "", **headers) -> web.Response:
         # The pages are written with lang="de"; i18n.js translates them in the browser.
         lang = lang or self.lang
         if lang != "de":
             html = html.replace('<html lang="de">', f'<html lang="{lang}">', 1)
-        return web.Response(text=html, content_type="text/html", headers=headers)
+        html = html.replace('src="/i18n.js"', f'src="/i18n.js?l={lang}&amp;v={self.etag}"', 1)
+        return self._static(req, html.encode(), "text/html", headers)
 
     async def h_index(self, req):
         self._dev_reload()
         if self.setup_required:
             # Before the first password is set, the setup page offers its own language switch.
             q = req.query.get("lang", "")
-            return self._page(self.setup_html, q if q in LANGS else "", **{"Cache-Control": "no-store"})
+            return self._page(req, self.setup_html, q if q in LANGS else "", **{"Cache-Control": "no-store"})
         if not self.is_authed(req):
-            resp = self._page(self.login_html, **{"Cache-Control": "no-store"})
+            resp = self._page(req, self.login_html, **{"Cache-Control": "no-store"})
             if req.cookies.get("eo_auth"):
                 resp.headers["Set-Cookie"] = "eo_auth=; Path=/; Max-Age=0; SameSite=Lax; HttpOnly"
             return resp
         if not self.eo.settings.cfg["wizard_done"]:
-            return self._page(self.wizard_html, **{"Cache-Control": "no-store"})
-        etag = f'"{self.etag}-{self.lang}"'
+            return self._page(req, self.wizard_html, **{"Cache-Control": "no-store"})
+        # Weak, because the compressed and the plain page share it.
+        etag = f'W/"{self.etag}-{self.lang}"'
         if req.headers.get("If-None-Match") == etag:
-            return web.Response(status=304)
-        return self._page(self.index_html, **{"Cache-Control": "no-cache", "ETag": etag})
+            return web.Response(status=304, headers={"ETag": etag, "Cache-Control": "no-cache"})
+        return self._page(req, self.index_html, **{"Cache-Control": "no-cache", "ETag": etag})
 
     async def h_wizard(self, req):
         if self.setup_required or not self.is_authed(req):
             raise web.HTTPFound("/")
-        return self._page(self.wizard_html, **{"Cache-Control": "no-store"})
+        return self._page(req, self.wizard_html, **{"Cache-Control": "no-store"})
 
     async def h_asset(self, req):
         self._dev_reload()
         asset = self.assets.get(req.match_info["path"])
         if asset is None:
             raise web.HTTPNotFound()
-        cache = ("public, max-age=31536000, immutable" if req.query.get("v") == self.etag
-                 else "no-cache")
-        return web.Response(body=asset[0], content_type=asset[1], charset="utf-8",
-                            headers={"Cache-Control": cache})
+        return self._static(req, asset[0], asset[1], {"Cache-Control": self._cache_for(req)})
+
+    def _cache_for(self, req: web.Request) -> str:
+        return ("public, max-age=31536000, immutable" if req.query.get("v") == self.etag
+                else "no-cache")
 
     async def h_i18n(self, req):
         self._dev_reload()
-        return web.Response(text=self.i18n_js, content_type="application/javascript",
-                            headers={"Cache-Control": "no-cache"})
+        # The page names its language (?l=de); without it the dictionary is included.
+        js = self.i18n_base if req.query.get("l") == "de" else self.i18n_js
+        return self._static(req, js.encode(), ASSET_TYPES[".js"], {"Cache-Control": self._cache_for(req)})
 
     async def h_wizard_done(self, req):
         doc = await self._json_body(req) or {}
@@ -777,7 +830,8 @@ class WebApi:
 
     async def h_energy(self, req):
         rng = {"year": 3, "month": 2}.get(req.query.get("range", ""), 1)
-        return web.json_response(self.eo.history.energy(rng))
+        # Reads all of hist.csv: in a thread, so status and control keep answering meanwhile.
+        return web.json_response(await asyncio.to_thread(self.eo.history.energy, rng))
 
     async def h_daily_import(self, req):
         force = req.query.get("force", "0") != "0"

@@ -1,4 +1,4 @@
-var pollFails=0;
+var pollFails=0,pollSeq=0,pollBusy=false,pollOk=Date.now();
 // Hinweis auf eine neue Version. "Später" blendet ihn nur für genau diese Version aus.
 function updDismissed(v){try{return localStorage.getItem('upd-dismiss')===v;}catch(e){return false;}}
 function updDismiss(){
@@ -62,9 +62,16 @@ function updInstall(){
     },3000);
   }).catch(function(){fail(T('Installation fehlgeschlagen: {0}',['']));});
 }
+// Every second, but never on top of a request that is still under way, and not in the background.
+function pollTick(){if(!pollBusy&&!document.hidden)poll();}
+// Called directly (after a command or saving), poll() always asks anew; the answer to an
+// older request is then ignored, because it does not know the change yet.
 function poll(){
-  api('/api/status').then(function(d){
-    pollFails=0;lastSt=d;
+  var my=++pollSeq;pollBusy=true;
+  // Short at first so a dead connection is replaced quickly, then longer for slow networks.
+  api('/api/status',null,Math.min(15000,4000*Math.pow(2,pollFails))).then(function(d){
+    if(my!==pollSeq)return;
+    pollBusy=false;pollFails=0;pollOk=Date.now();lastSt=d;
     $('conn-lost-ov').style.display='none';
     // Keine Vorzeichen als Bedeutungsträger: die Richtung steht in Worten darunter.
     if(d.has_prod===false){setHtml('sp','&ndash;');setTxt('sp-dir',T('nicht gemessen'));}
@@ -108,8 +115,9 @@ function poll(){
     }
     if(!cfg.loaded)loadCfg(d.cfg);
   }).catch(function(){
-    pollFails++;
-    if(pollFails>=3)$('conn-lost-ov').style.display='flex';
+    if(my!==pollSeq)return;
+    pollBusy=false;pollFails++;
+    if(pollFails>=3||Date.now()-pollOk>10000)$('conn-lost-ov').style.display='flex';
   });
 }
 // Die Hysterese ist als Dauer eingestellt, gezaehlt wird aber in Abfragen - die

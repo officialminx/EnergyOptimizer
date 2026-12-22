@@ -1,10 +1,19 @@
 var DEMO=/[?&]demo=1\b/.test(location.search);
-function api(url,opts){
+// Reads give up after a while. When the phone changes between Wi-Fi and mobile data or
+// wakes up, a request on the old connection is never answered; the browser would wait a
+// minute for it and block its few connections. Aborting makes it open a new one.
+var READ_MAX_MS=15000;
+function api(url,opts,maxMs){
   if(DEMO)return Promise.resolve(mock(url,opts));
-  return fetch(url,opts).then(function(r){
+  var early=url==='/api/status'?window.earlyStatus:null,tm=0,ac=null,p;
+  if(early){window.earlyStatus=null;ac=early.ac;p=early.p;}
+  else if(opts&&opts.method&&opts.method!=='GET')p=fetch(url,opts);
+  else{ac=new AbortController();p=fetch(url,Object.assign({},opts,{signal:ac.signal}));}
+  if(ac)tm=setTimeout(function(){ac.abort();},maxMs||READ_MAX_MS);
+  return p.then(function(r){
     if(r.status===401){location.replace('/');return new Promise(function(){});}  // Sitzung abgelaufen -> Login-Seite
     return r.json();
-  });
+  }).then(function(d){clearTimeout(tm);return d;},function(e){clearTimeout(tm);throw e;});
 }
 var DM={
   names:['Boiler','W\u00e4rmepumpe','Wallbox','Poolpumpe'].map(function(x){return T(x);}),
